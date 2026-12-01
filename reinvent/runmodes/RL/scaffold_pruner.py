@@ -42,7 +42,7 @@ class ScaffoldPruner:
         scaffolds,
         normalize=None,
         alpha=0.1,
-        warmup=50,
+        warmup=30,
         margin=0.2,
         patience=1,
         min_keep=1,
@@ -88,7 +88,7 @@ class ScaffoldPruner:
 
         if self.samples_csv:
             with open(self.samples_csv, "w", newline="") as f:
-                csv.writer(f).writerow(["step", "scaffold", "score", "valid"])
+                csv.writer(f).writerow(["step", "scaffold", "score", "valid", "ema", "max_ema", "threshold", "streak", "candidate", "pruned"])          
 
     def _step_value(self, vals):
         """Fasst die gültigen Scores eines Scaffolds in einem Schritt zu einer Zahl zusammen."""
@@ -110,12 +110,12 @@ class ScaffoldPruner:
         for scaf, sc, ok in zip(sampled_scaffolds, scores, valid_mask):
             key = self.normalize(scaf)
             good = bool(ok) and not np.isnan(sc)
-            rows.append((step, key, float(sc), int(good)))
+            rows.append((key, float(sc), int(good)))
             if good:
                 per_scaffold.setdefault(key, []).append(sc)
 
-        if self.samples_csv:
-            self._write_rows(rows)
+        #if self.samples_csv:
+         #   self._write_rows(rows)
 
         # 2) Pro Scaffold: Wert dieses Schritts, daraus der gleitende Mittelwert.
         #    Das läuft immer, auch im Warm-up und im Cooldown.
@@ -125,12 +125,41 @@ class ScaffoldPruner:
             self.ema[key] = (1 - self.alpha) * old + self.alpha * m
             self.n_samples[key] = self.n_samples.get(key, 0) + len(vals)
 
+          # 3) bis 7) Entscheidung
+        removed, info = self._decide(step)
+
+        # 8) Protokoll: eine Zeile pro Probe, EMA und Entscheidung des Scaffolds dazu.
+        if self.samples_csv:
+            out = []
+            for key, sc, good in rows:
+                d = info.get(key, {})
+                out.append((
+                    step, key, sc, good,
+                    self.ema.get(key, ""),       # EMA nach diesem Step
+                    d.get("max_ema", ""),        # leer = in diesem Step nicht bewertet
+                    d.get("threshold", ""),
+                    d.get("streak", ""),
+                    d.get("candidate", ""),
+                    d.get("pruned", ""),
+                ))
+            self._write_rows(out)
+
+        return removed         
+
+    def _decide(self, step):
+        """Schritte 3-7. Gibt (entfernt, info) zurück.
+
+        info: normalisierter Scaffold -> {max_ema, threshold, streak, candidate, pruned}.
+        Ist info leer, wurde in diesem Step nicht bewertet.
+        """
+        info = {}
+
         # 3) Keine Entscheidung im Warm-up und nicht direkt nach einer Entfernung.
         if step < self.warmup:
-            return False
+            return False, info
 
         if self.last_removal_step is not None and step < self.last_removal_step + self.cooldown:
-            return False
+            return False, info
 
         # 4) Nur Zeilen mit genug Messwerten können verglichen werden.
         known = {}
@@ -140,32 +169,44 @@ class ScaffoldPruner:
                 known[line] = self.ema[key]
 
         if len(known) < 2:
-            return False
+            return False, info
 
         # 5) Wer liegt unter der Schwelle? Die Serie zählt hoch, Erholung setzt sie zurück.
-        threshold = max(known.values()) - self.margin
+        max_ema = max(known.values())
+        threshold = max_ema - self.margin
         candidates = []
 
         for line, value in known.items():
             if value < threshold:
                 self.below_streak[line] = self.below_streak.get(line, 0) + 1
-
-                if self.below_streak[line] >= self.patience:
+                is_candidate = self.below_streak[line] >= self.patience
+                if is_candidate:
                     candidates.append(line)
+
             else:
                 self.below_streak[line] = 0
+                is_candidate = False
+
+            info[self.normalize(line)] = {
+                "max_ema": max_ema,
+                "threshold": threshold,
+                "streak": self.below_streak[line],
+                "candidate": int(is_candidate),
+                "pruned": 0,
+            } 
 
         # 6) Höchstens EINE Zeile: die schlechteste, und nie unter min_keep.
         if not candidates or len(self.active) <= self.min_keep:
-            return False
+            return False, info
 
         worst = min(candidates, key=lambda line: known[line])
 
         self.history.append((step, [worst]))
         self.active = [line for line in self.active if line != worst]
+        info[self.normalize(worst)]["pruned"] = 1
 
         # 7) Neustart: Schwelle und Serien gelten nach der Entfernung nicht mehr.
         self.below_streak.clear()
         self.last_removal_step = step
 
-        return True
+        return True, info
