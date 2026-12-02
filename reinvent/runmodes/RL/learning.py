@@ -131,7 +131,13 @@ class Learning(ABC):
         self.start_time = time.time()
 
         for step in range(self.max_steps):
+            t = time.perf_counter()
+            logger.info("STEP %d: sample start (%d Scaffold-Zeilen)",
+                        step, len(self.input_smilies))
             self.sampled = self.sampling_model.sample(self.input_smilies)
+            logger.info("STEP %d: sample ok (%.1fs, %d SMILES)",
+                        step, time.perf_counter() - t, len(self.sampled.smilies))
+
 
             if logger.isEnabledFor(VERBOSE):
                 for smi, state in zip(self.sampled.smilies, self.sampled.states):
@@ -144,9 +150,14 @@ class Learning(ABC):
                 self.sampled.states == SmilesState.DUPLICATE, False, True
             )
 
+            t = time.perf_counter()
+            logger.info("STEP %d: scoring start", step)
             results = self.score()
+            logger.info("STEP %d: scoring ok (%.1fs)", step, time.perf_counter() - t)
 
+            t = time.perf_counter()
             self._after_score(results, step)
+            logger.info("STEP %d: pruner ok (%.1fs)", step, time.perf_counter() - t)
 
             if self._state.diversity_filter:
                 df_mask = np.where(self.invalid_mask, True, False)
@@ -169,7 +180,9 @@ class Learning(ABC):
                 for inp, outp, nll in zip(self.sampled.items1, self.sampled.items2, self.sampled.nlls):
                     orig.append(SampledSequencesDTO(inp, outp, nll))
 
+            t = time.perf_counter()
             agent_lls, prior_lls, augmented_nll, loss = self.update(results, orig)
+            logger.info("STEP %d: update ok (%.1fs)", step, time.perf_counter() - t)
 
             state_dict = self._state.as_dict()
             self._state_info.update(state_dict)
@@ -188,6 +201,7 @@ class Learning(ABC):
                 augmented_nll=augmented_nll,
                 loss=loss.item(),
             )
+            logger.info("STEP %d: report ok", step)
 
             if converged(mean_scores, step):
                 logger.info(f"Terminating early in {step = }")

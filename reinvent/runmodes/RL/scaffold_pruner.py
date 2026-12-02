@@ -1,40 +1,47 @@
-"""Scaffold-Pruning für LibInvent-RL.
+"""Scaffold pruning for LibInvent-RL.
 
-Der Pruner merkt sich pro Scaffold einen gleitenden Score (EMA) und entscheidet
-nach einer Warm-up-Phase, welche Zeile der Scaffold-Liste entfernt wird.
-Er kennt weder REINVENT noch Torch, nur Listen und Zahlen, und lässt sich
-deshalb mit erfundenen Daten testen.
+The pruner maintains a moving average (EMA) score for each scaffold and,
+following a warm-up phase, determines which entry in the scaffold list
+should be removed. It has no dependency on REINVENT or Torch—relying
+solely on lists and numerical values—which allows it to be tested
+using synthetic data.
 
-Feste Regeln:
-- Pro Schritt wird höchstens EINE Zeile entfernt (die schlechteste).
-- Nach jeder Entfernung gibt es eine Pause (cooldown), in der nichts bewertet wird.
+Fixed rules:
+- At most one entry (the worst-performing one) is removed per step.
+- Each removal is followed by a cooldown period during which no
+evaluations take place.
 """
 
 import csv
 
 import numpy as np
 
+import logging
+import time
+
+logger = logging.getLogger(__name__)
+
 
 class ScaffoldPruner:
-    """Entfernt Scaffold-Varianten, die über mehrere Schritte deutlich unter der besten liegen.
+    """Removes scaffold variants that perform significantly worse than the best one over several steps.
 
-    scaffolds:    Originalzeilen der .smi (mit Nummern an den Anknüpfungspunkten)
-    normalize:    Funktion, die Strings in eine Einheitsform bringt
-                  (z. B. Nummern entfernen), damit Proben und Zeilen zusammenpassen
-    alpha:        Gewicht des neuesten Schritts im gleitenden Mittelwert (0 < alpha <= 1)
-    warmup:       vor diesem Schritt wird nichts entfernt
-    cooldown:     nach einer Entfernung so viele Schritte Pause, bevor wieder bewertet wird;
-                  None = gleich lang wie warmup
-    margin:       erlaubter Abstand zum besten Scaffold (>= 0)
-    patience:     so viele bewertete Schritte hintereinander muss ein Scaffold unter der
-                  Schwelle liegen, bevor er entfernt wird (1 = sofort)
-    min_keep:     Untergrenze für die Zahl aktiver Zeilen; ein Schutz, kein Zwang
-    min_samples:  so viele gültige Proben insgesamt, bevor ein Scaffold bewertet wird
-    aggregate:    "mean" (Mittel aller gültigen Proben eines Schritts) oder
-                  "top" (Mittel der besten Proben eines Schritts)
-    top_fraction: Anteil der besten Proben bei aggregate="top"
-    samples_csv:  Pfad für ein Protokoll aller Proben (None = kein Protokoll);
-                  eine bestehende Datei wird beim Start überschrieben
+    scaffolds:    Original lines from the .smi file (with numbers at the attachment points)
+    normalize:    A function that converts strings into a standardized format
+    (e.g., by removing numbers) so that samples and lines can be matched
+    alpha:        Weight assigned to the most recent step in the moving average (0 < alpha <= 1)
+    warmup:       Number of steps before any scaffolds are removed
+    cooldown:     Number of steps to wait after a removal before resuming evaluation;
+    if set to None, it defaults to the same value as 'warmup'
+    margin:       Allowed deviation from the best-performing scaffold (>= 0)
+    patience:     Number of consecutive evaluation steps a scaffold must remain below the
+    threshold before it is removed (1 = immediate removal)
+    min_keep:     Lower limit for the number of active scaffolds; serves as a safeguard rather than a strict constraint
+    min_samples:  Total number of valid samples required before a scaffold is evaluated
+    aggregate:    Method for aggregation: "mean" (average of all valid samples in a step) or
+    "top" (average of the best-performing samples in a step)
+    top_fraction: The proportion of top-performing samples to consider when aggregate="top"
+    samples_csv:  Path to a log file for all samples (None = no logging); 
+    if the file already exists, it will be overwritten upon startup
     """
 
     def __init__(
@@ -53,19 +60,19 @@ class ScaffoldPruner:
         cooldown=None,
     ):
         if not 0 < alpha <= 1:
-            raise ValueError("alpha muss in (0, 1] liegen")
+            raise ValueError("alphahas to be between (0, 1]")
         if margin < 0:
-            raise ValueError("margin darf nicht negativ sein")
+            raise ValueError("margin must not be negative")
         if patience < 1:
-            raise ValueError("patience muss mindestens 1 sein")
+            raise ValueError("patience has to be at least 1")
         if min_keep < 1:
-            raise ValueError("min_keep muss mindestens 1 sein")
+            raise ValueError("min_keep has to be at least 1")
         if aggregate not in ("mean", "top"):
-            raise ValueError("aggregate muss 'mean' oder 'top' sein")
+            raise ValueError("aggregate has to be 'mean' or 'top'")
         if not 0 < top_fraction <= 1:
-            raise ValueError("top_fraction muss in (0, 1] liegen")
+            raise ValueError("top_fraction to be between (0, 1]")
         if cooldown is not None and cooldown < 0:
-            raise ValueError("cooldown darf nicht negativ sein")
+            raise ValueError("cooldown must not be negative")
 
         self.normalize = normalize or (lambda s: s)
         self.alpha = alpha
@@ -80,18 +87,18 @@ class ScaffoldPruner:
         self.samples_csv = samples_csv
 
         self.active = list(scaffolds)  # create a list (called self.active) with the input of the scaffolds-list, the order of the scaffolds is preserved, to avoid deleting wrong scaffolds in the original list
-        self.ema = {}  # normalisierter Scaffold -> gleitender Wert
-        self.n_samples = {}  # normalisierter Scaffold -> Zahl gültiger Proben insgesamt
-        self.below_streak = {}  # Originalzeile -> bewertete Schritte in Folge unter der Schwelle
-        self.last_removal_step = None  # Schritt der letzten Entfernung
-        self.history = []  # (Schritt, entfernte Zeilen)
+        self.ema = {}  # normalized scaffold -> sliding value
+        self.n_samples = {}  # normalized scaffold -> Total number of valid samples
+        self.below_streak = {}  # Original parts -> evaluated steps in sequence below the threshold
+        self.last_removal_step = None  # Step of the final removal
+        self.history = []  # (step, removed lines)
 
         if self.samples_csv:
             with open(self.samples_csv, "w", newline="") as f:
                 csv.writer(f).writerow(["step", "scaffold", "score", "valid", "ema", "max_ema", "threshold", "streak", "candidate", "pruned"])          
 
     def _step_value(self, vals):
-        """Fasst die gültigen Scores eines Scaffolds in einem Schritt zu einer Zahl zusammen."""
+        """Calculates the mean of the valid scores for a scaffold in a single step"""
         if self.aggregate == "mean":
             return float(np.mean(vals))
         k = max(1, int(np.ceil(len(vals) * self.top_fraction)))
@@ -102,11 +109,14 @@ class ScaffoldPruner:
             csv.writer(f).writerows(rows)
 
     def update(self, sampled_scaffolds, scores, valid_mask, step):
-        """Verarbeitet einen RL-Schritt. Gibt True zurück, wenn eine Zeile entfernt wurde."""
+        """Processes an RL step. Returns True if a line has been removed."""
+        t0 = time.perf_counter()
+        logger.info("pruner step=%d: %d samples, %d active lines",
+                    step, len(sampled_scaffolds), len(self.active))
         per_scaffold = {}
         rows = []
 
-        # 1) Jede Probe gehört zu dem Scaffold, aus dem sie entstanden ist.
+        # 1) Each sample can be assigned to its original scaffold.
         for scaf, sc, ok in zip(sampled_scaffolds, scores, valid_mask):
             key = self.normalize(scaf)
             good = bool(ok) and not np.isnan(sc)
@@ -114,29 +124,28 @@ class ScaffoldPruner:
             if good:
                 per_scaffold.setdefault(key, []).append(sc)
 
-        #if self.samples_csv:
-         #   self._write_rows(rows)
 
-        # 2) Pro Scaffold: Wert dieses Schritts, daraus der gleitende Mittelwert.
-        #    Das läuft immer, auch im Warm-up und im Cooldown.
+
+        # 2) For each Scaffold: Score-Value for this step, used to calculate the moving average. 
+        #    This runs continuously, including during warm-up and cool-down.
         for key, vals in per_scaffold.items():
             m = self._step_value(vals)
             old = self.ema.get(key, m)
             self.ema[key] = (1 - self.alpha) * old + self.alpha * m
             self.n_samples[key] = self.n_samples.get(key, 0) + len(vals)
 
-          # 3) bis 7) Entscheidung
+          # 3) to 7) see def _decide 
         removed, info = self._decide(step)
 
-        # 8) Protokoll: eine Zeile pro Probe, EMA und Entscheidung des Scaffolds dazu.
+        # 8) Protocol: one line for each sample, EMA and the corresponding decision regarding the scaffold.
         if self.samples_csv:
             out = []
             for key, sc, good in rows:
                 d = info.get(key, {})
                 out.append((
                     step, key, sc, good,
-                    self.ema.get(key, ""),       # EMA nach diesem Step
-                    d.get("max_ema", ""),        # leer = in diesem Step nicht bewertet
+                    self.ema.get(key, ""),       # EMA after this Step
+                    d.get("max_ema", ""),        # empty = not evaluated in this step
                     d.get("threshold", ""),
                     d.get("streak", ""),
                     d.get("candidate", ""),
@@ -144,24 +153,29 @@ class ScaffoldPruner:
                 ))
             self._write_rows(out)
 
+        logger.info("pruner step=%d finished in %.3fs, removed=%s",
+                    step, time.perf_counter() - t0, removed)
         return removed         
 
     def _decide(self, step):
-        """Schritte 3-7. Gibt (entfernt, info) zurück.
+        """Steps 3) to 7). Returns (removed, info). 
 
-        info: normalisierter Scaffold -> {max_ema, threshold, streak, candidate, pruned}.
-        Ist info leer, wurde in diesem Step nicht bewertet.
+        info: normalized scaffold -> {max_ema, threshold, streak, candidate, pruned}. 
+        If info is empty, no evaluation took place during this step.
         """
         info = {}
 
-        # 3) Keine Entscheidung im Warm-up und nicht direkt nach einer Entfernung.
+        # 3) No decisions during the warmup phase and after pruning (during cooldown phase). 
         if step < self.warmup:
+            logger.info("pruner step=%d: Warm-up (<%d)", step, self.warmup)
             return False, info
 
         if self.last_removal_step is not None and step < self.last_removal_step + self.cooldown:
+            logger.info("pruner step=%d: Cooldown until Step %d",
+                        step, self.last_removal_step + self.cooldown)
             return False, info
 
-        # 4) Nur Zeilen mit genug Messwerten können verglichen werden.
+        # 4) Only lines with a sufficient number of measured values ​​can be compared.
         known = {}
         for line in self.active:
             key = self.normalize(line)
@@ -169,9 +183,10 @@ class ScaffoldPruner:
                 known[line] = self.ema[key]
 
         if len(known) < 2:
+            logger.info("pruner step=%d: nur %d vergleichbare Zeilen", step, len(known))
             return False, info
 
-        # 5) Wer liegt unter der Schwelle? Die Serie zählt hoch, Erholung setzt sie zurück.
+        # 5) If a scaffold is below the threshold the streak counts upward: a recovery resets it.
         max_ema = max(known.values())
         threshold = max_ema - self.margin
         candidates = []
@@ -193,19 +208,24 @@ class ScaffoldPruner:
                 "streak": self.below_streak[line],
                 "candidate": int(is_candidate),
                 "pruned": 0,
-            } 
+            }
 
-        # 6) Höchstens EINE Zeile: die schlechteste, und nie unter min_keep.
+        logger.info("pruner step=%d: max_ema=%.3f threshold=%.3f streaks=%s candidates=%d",
+                    step, max_ema, threshold,
+                    {self.normalize(l)[:20]: self.below_streak[l] for l in known},
+                    len(candidates)) 
+
+        # 6) At most ONE line is pruned: the worst one, and never below min_keep.
         if not candidates or len(self.active) <= self.min_keep:
             return False, info
 
         worst = min(candidates, key=lambda line: known[line])
-
+        logger.warning("pruner step=%d: REMOVED %s (ema=%.3f)", step, worst, known[worst])
         self.history.append((step, [worst]))
         self.active = [line for line in self.active if line != worst]
         info[self.normalize(worst)]["pruned"] = 1
 
-        # 7) Neustart: Schwelle und Serien gelten nach der Entfernung nicht mehr.
+        # 7) Restart: Thresholds and streaks no longer apply after removal.
         self.below_streak.clear()
         self.last_removal_step = step
 
